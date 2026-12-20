@@ -168,7 +168,6 @@ public class Consumer {
     private static final long [] EMPTY_ACK_SET = new long[0];
 
     private static final double avgPercent = 0.9;
-    private boolean preciseDispatcherFlowControl;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
     private final boolean isAcknowledgmentAtBatchIndexLevelEnabled;
@@ -270,7 +269,6 @@ public class Consumer {
         // Ensure we start from compacted view
         this.startMessageId = (readCompacted && startMessageId == null) ? MessageId.earliest : startMessageId;
 
-        this.preciseDispatcherFlowControl = cnx.isPreciseDispatcherFlowControl();
         PERMITS_RECEIVED_WHILE_CONSUMER_BLOCKED_UPDATER.set(this, 0);
         MESSAGE_PERMITS_UPDATER.set(this, 0);
         UNACKED_MESSAGES_UPDATER.set(this, 0);
@@ -436,14 +434,22 @@ public class Consumer {
                     } else {
                         remainingUnacked = batchSize;
                     }
-                    sendingAllowed =
-                            pendingAcks.addPendingAckIfAllowed(entry.getLedgerId(), entry.getEntryId(),
+                    int replacedRemainingUnacked =
+                            pendingAcks.addPendingAckAndGetReplaced(entry.getLedgerId(), entry.getEntryId(),
                                     remainingUnacked, stickyKeyHash);
+                    sendingAllowed = replacedRemainingUnacked != PendingAcksMap.PENDING_ACK_ADD_NOT_ALLOWED;
+                    if (replacedRemainingUnacked > 0) {
+                        // The entry is sent again while it is still pending, for example after an aborted
+                        // transaction. Its replaced remaining count is already in unackedMessages.
+                        unackedMessages -= replacedRemainingUnacked;
+                    }
                     if (!sendingAllowed) {
                         // sending isn't allowed when pending acks doesn't accept adding the entry
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         log.debug()
@@ -522,6 +528,11 @@ public class Consumer {
     @VisibleForTesting
     void incrementUnackedMessagesForTesting(int unackedMessages) {
         incrementUnackedMessages(unackedMessages);
+    }
+
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
     }
 
     void notifyChannelWritable() {
@@ -1684,7 +1695,7 @@ public class Consumer {
     }
 
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return cnx.isPreciseDispatcherFlowControl();
     }
 
     public int getMaxUnackedMessages() {

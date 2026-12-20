@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsExcep
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableBoolean;
+import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
@@ -278,26 +279,29 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // Drop this consumer's chunk uuid mappings, otherwise its pending chunks stay unassignable forever.
         assignor.removeConsumer(consumer);
         if (removeConsumerInstance(consumer)) {
-            // decrement unack-message count for removed consumer. Only the removal that actually
-            // unregisters the consumer may debit it, otherwise removing an already-removed consumer
-            // debits the same messages again and drives the subscription counter negative.
-            addUnAckedMessages(-consumer.getUnackedMessages());
             removeConsumerInstanceFromList(consumer);
             log.info()
                     .attr("consumer", consumer)
                     .attr("pendingAcks", consumer.getPendingAcks().size())
                     .log("Removed consumer with pending acks");
-            if (consumerList.isEmpty()) {
+            // Drain under the PendingAcksMap lock and debit exactly what was drained. A later ack finds nothing
+            // (the map is closed) and skips its debit; an ack that won the lock was debited by the ack path.
+            // Only the removal that actually unregisters the consumer may debit, otherwise a repeated removal
+            // debits the same messages again and drives the subscription counter negative.
+            boolean consumersLeft = !consumerList.isEmpty();
+            MutableInt drainedUnacked = new MutableInt(0);
+            MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
+            consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                drainedUnacked.add(remainingUnacked);
+                if (consumersLeft && addMessageToReplay(ledgerId, entryId, stickyKeyHash)) {
+                    notifyAddedToReplay.setTrue();
+                }
+            });
+            addUnAckedMessages(-drainedUnacked.intValue());
+            if (!consumersLeft) {
                 clearComponentsAfterRemovedAllConsumers();
             } else {
                 log.debug("Consumers are left, reading more entries");
-                MutableBoolean notifyAddedToReplay = new MutableBoolean(false);
-                consumer.getPendingAcks().forEachAndClose((ledgerId, entryId, batchSize, stickyKeyHash) -> {
-                    boolean addedToReplay = addMessageToReplay(ledgerId, entryId, stickyKeyHash);
-                    if (addedToReplay) {
-                        notifyAddedToReplay.setTrue();
-                    }
-                });
                 // Restore the invariant that the dispatcher total equals the sum of the removal balances of the
                 // remaining consumers. Exclude Flow permits that have not updated the dispatcher total yet.
                 int availablePermits = consumer.getAvailablePermitsForDispatcherRemoval();
@@ -868,11 +872,18 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public void markDeletePositionMoveForward() {
+        markDeletePositionMoveForward(true);
+    }
+
+    protected void markDeletePositionMoveForward(boolean removePendingAcks) {
         Position markDeletePosition = cursor.getMarkDeletedPosition();
         if (markDeletePosition != null) {
             synchronized (this) {
                 // Replay positions and sticky-key hash counts must be updated under the dispatcher lock.
                 redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
+                if (!removePendingAcks) {
+                    return;
+                }
                 // removeConsumer debits a removed consumer's unacked messages under the same lock. Holding it here
                 // keeps a consumer that removeConsumer has already debited from being debited again for the same
                 // pending acks: consumerList only holds consumers that are still registered.
@@ -971,6 +982,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     @Override
     public SubType getType() {
         return SubType.Shared;
+    }
+
+    @Override
+    protected void onEntryRescheduled(MessageMetadata msgMetadata, Consumer consumer) {
+        // The assignor dropped the uuid of a last chunk when it assigned the chunk. The chunk is replayed, and the
+        // replay must go to the consumer that holds the earlier chunks. Key_Shared does not use the assignor.
+        if (msgMetadata != null && getType() == SubType.Shared) {
+            assignor.pinLastChunk(msgMetadata, consumer);
+        }
     }
 
     @Override
